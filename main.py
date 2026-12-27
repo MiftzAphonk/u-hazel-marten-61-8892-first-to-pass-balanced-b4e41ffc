@@ -44,12 +44,17 @@ LBRACE = 0x7B   # {
 RBRACE = 0x7D   # }
 LF = 0x0A       # \n, the only line terminator
 
-# For each closer byte, the opener byte it must match.
-MATCHING_OPENER = {
-    RPAREN: LPAREN,
-    RBRACK: LBRACK,
-    RBRACE: LBRACE,
-}
+# For each closer byte, the opener byte it must match. Stored as a flat
+# table indexed by byte value (0 for openers, which are all < 0x80) so
+# the per-bracket loop is a list index instead of a dict lookup.
+_OPENER_FOR = [0] * 128
+_OPENER_FOR[RPAREN] = LPAREN
+_OPENER_FOR[RBRACK] = LBRACK
+_OPENER_FOR[RBRACE] = LBRACE
+
+# The only balanced two-bracket lines, for a constant-time fast path
+# (the common case in files of many short lines).
+_PAIRS = frozenset((b"()", b"[]", b"{}"))
 
 # Every byte value except the six brackets and LF, for bytes.translate:
 # deleting these leaves exactly the bytes that can affect an answer,
@@ -70,16 +75,27 @@ def line_is_balanced(brackets):
     Iterative stack scan: openers are pushed, a closer must match the
     most recent still-open opener (reverse order of opening).
     """
-    # An odd number of brackets can never pair up completely.
-    if len(brackets) & 1:
+    n = len(brackets)
+    # No brackets (including the empty line) is balanced; an odd
+    # number of brackets can never pair up completely.
+    if n == 0:
+        return True
+    if n & 1:
+        return False
+    if n == 2:
+        return brackets in _PAIRS
+    opener_for = _OPENER_FOR
+    # A balanced line must start with an opener and end with a closer;
+    # either check failing settles the line without scanning it. This
+    # rejects e.g. a 40,000-bracket line opening with a closer in O(1).
+    if opener_for[brackets[0]] or not opener_for[brackets[-1]]:
         return False
     stack = bytearray()
     push = stack.append
     pop = stack.pop
-    matching = MATCHING_OPENER
     for byte in brackets:
-        opener = matching.get(byte)
-        if opener is None:
+        opener = opener_for[byte]
+        if not opener:
             # Not a closer, so it is one of the three openers.
             push(byte)
         elif stack and stack[-1] == opener:
@@ -115,9 +131,23 @@ def solve(data):
         lines.pop()
     # If the file (against the brief) lacks a trailing LF, the last
     # piece is a real final line and is kept as is.
-    return b"".join(
-        _TRUE if line_is_balanced(line) else _FALSE for line in lines
-    )
+    # Fast paths inline, with hoisted locals, for the max-size case
+    # (500,000 lines): a line with no brackets is balanced and a
+    # two-bracket line is balanced iff it is a matching pair, so
+    # neither needs a function call or a stack. Everything else goes
+    # through the full stack scan. Verdicts are identical either way.
+    out = []
+    append = out.append
+    pairs = _PAIRS
+    balanced = line_is_balanced
+    for line in lines:
+        if not line:
+            append(_TRUE)
+        elif len(line) == 2:
+            append(_TRUE if line in pairs else _FALSE)
+        else:
+            append(_TRUE if balanced(line) else _FALSE)
+    return b"".join(out)
 
 
 def main():
